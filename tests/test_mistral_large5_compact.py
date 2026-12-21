@@ -275,9 +275,8 @@ class TestCompactExperts(unittest.TestCase):
         other = plan._replace(pad=plan.pad + 1)
         empty = mx.zeros((1,))
         ranks = mx.zeros((512, 1), dtype=mx.int32)
-        switch = compact.CompactSwitch(
-            compact.nn.Module(), empty, empty, ranks, 8, frozenset({plan})
-        )
+        inner = compact.SwitchClampedReLU2MLP(32, 32, 10, clamp_scale=16.0)
+        switch = compact.CompactSwitch(inner, empty, empty, ranks, 8, frozenset({plan}))
         switch.eval()
         x = mx.zeros((1, 205, _D), dtype=mx.bfloat16)
         idx = mx.zeros((1, 205, 10), dtype=mx.uint32)

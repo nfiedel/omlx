@@ -3,6 +3,8 @@
 
 import hashlib
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,16 +13,26 @@ from omlx.patches.mistral_large5 import compact_format as fmt
 
 try:
     import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
 
-    from omlx.patches.mistral_large5 import compact_convert
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches.mistral_large5 import compact, compact_convert, loading
     from omlx.patches.mistral_large5.compact import _restore_weights
     from omlx.patches.mistral_large5.compact_pack import pack_experts
+    from omlx.patches.mistral_large5.config import ModelConfig
+    from omlx.patches.mistral_large5.model import Model
 except ImportError:
     mx = None
 
 needs_metal = pytest.mark.skipif(
     mx is None or not mx.metal.is_available(), reason="requires MLX Metal"
 )
+needs_nax = pytest.mark.skipif(
+    mx is None or not mx.metal.is_available() or not is_nax_available(),
+    reason="requires a NAX GPU",
+)
+needs_mlx = pytest.mark.skipif(mx is None, reason="requires MLX")
 _LAYERS = "language_model.model.layers.{}.mlp.switch_mlp."
 _EXTRA = {
     "tokenizer.json": b'{"model": "tokens"}',
@@ -469,3 +481,319 @@ def test_conversion_rejects_inputs_it_cannot_pack(tmp_path):
     with pytest.raises(ValueError, match="not a Mistral Large 5"):
         compact_convert.convert(src, tmp_path / "c")
     assert not any((tmp_path / name).exists() for name in "abc")
+
+
+def _prefix(index=2):
+    return _LAYERS.format(index)
+
+
+def _moe_source(tmp_path, experts=16):
+    """A small model whose MoE layer has the real expert dimensions."""
+    from tests.test_mistral_large5 import _tiny_config
+    from tests.test_mistral_large5_compact import _bank
+
+    cfg = _tiny_config()
+    text = cfg.text_config
+    text.moe_latent_size, text.moe_intermediate_size = 1536, 7168
+    text.n_routed_experts, text.num_experts_per_tok = experts, 10
+    spec = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    model = Model(cfg)
+    nn.quantize(
+        model,
+        class_predicate=lambda path, module: (
+            spec if path in (_prefix() + "w1", _prefix() + "w2") else False
+        ),
+    )
+    bank, _ = _bank()
+    bank = tuple(np.tile(a, (experts // 2, 1, 1)) for a in bank)
+    params = dict(tree_flatten(model.parameters()))
+    for suffix, array in zip(fmt.DENSE_SUFFIXES, bank):
+        params[_prefix() + suffix] = mx.array(array)
+    src = tmp_path / "src"
+    src.mkdir()
+    shard = src / "model-00001-of-00001.safetensors"
+    mx.save_safetensors(str(shard), params, {"format": "mlx"})
+    headers, _ = fmt.read_header(shard)
+    index = {
+        "metadata": {"total_size": sum(i.end - i.begin for i in headers.values())},
+        "weight_map": {name: shard.name for name in headers},
+    }
+    (src / fmt.INDEX_NAME).write_text(json.dumps(index))
+    (src / "config.json").write_text(
+        json.dumps({**cfg.to_dict(), "quantization": spec})
+    )
+    return src, bank
+
+
+@pytest.fixture
+def small_moe(tmp_path, monkeypatch):
+    src, bank = _moe_source(tmp_path)
+    layers = {_prefix(): 2}
+    monkeypatch.setattr(compact_convert, "_compact_candidates", lambda cfg: layers)
+    monkeypatch.setattr(loading, "_compact_candidates", lambda cfg: layers)
+    monkeypatch.setattr(loading, "load_processor", lambda *a, **k: None)
+    monkeypatch.setattr(loading, "_canary_path", lambda: tmp_path / "canary.json")
+    dst = tmp_path / "dst"
+    compact_convert.convert(src, dst, log=lambda message: None)
+    return SimpleNamespace(src=src, dst=dst, bank=bank, canary=tmp_path / "canary.json")
+
+
+def _assert_restores(bank, ranks, up, scales, down):
+    keep = ranks >= 0
+    np.testing.assert_array_equal(np.asarray(up)[keep], bank[0][keep])
+    assert not np.asarray(up)[~keep].any()
+    np.testing.assert_array_equal(np.asarray(scales)[keep], bank[1][keep])
+    assert (np.asarray(scales)[~keep] == 127).all()
+    word = np.zeros(keep.shape[:1] + (896,), np.uint32)
+    for k in range(8):
+        lane = keep.reshape(-1, 896, 8)[..., k].astype(np.uint32)
+        word |= lane * np.uint32(15 << (4 * k))
+    np.testing.assert_array_equal(np.asarray(down), bank[2] & word[:, None, :])
+
+
+def _switch(model):
+    return model.language_model.model.layers[2].mlp.switch_mlp
+
+
+def _marked(directory):
+    raw = json.loads((directory / "config.json").read_text())
+    return ModelConfig.from_dict(raw), fmt.parse_marker(raw)
+
+
+@needs_nax
+@pytest.mark.parametrize("lazy", [False, True])
+def test_converted_checkpoint_loads_packed_layers(small_moe, lazy):
+    headers = fmt.read_checkpoint_headers(small_moe.dst)
+    rows = headers[_prefix() + "w1.weight"][1].shape[0]
+    model, _ = loading.load(small_moe.dst, lazy=lazy)
+    switch = _switch(model)
+    assert type(switch) is compact.CompactSwitch
+    assert switch.w1.weight.shape == (rows, 192)
+    assert switch.ranks.shape == (16, 7168)
+    assert switch.cap == np.diff(np.asarray(switch.offsets)).max()
+    restored = compact._restore_weights(
+        switch.w1.weight,
+        switch.w1.scales,
+        switch.w2.weight,
+        switch.offsets,
+        switch.ranks,
+    )
+    _assert_restores(small_moe.bank, np.asarray(switch.ranks), *restored)
+    workspace = 512 * 7168 * (2 * 192 * 4 + 48)
+    assert model.language_model._omlx_prefill_scratch_bytes >= workspace
+
+
+@needs_nax
+def test_canary_verdict_is_reused_by_the_next_load(small_moe, monkeypatch):
+    calls = []
+
+    def prepare():
+        calls.append(1)
+        return compact.canary_plans()
+
+    monkeypatch.setattr(loading, "prepare_compaction", prepare)
+    for _ in range(2):
+        switch = _switch(loading.load(small_moe.dst)[0])
+        assert type(switch) is compact.CompactSwitch
+        assert switch._checked_plans == compact.canary_plans()
+    assert len(calls) == 1
+    assert list(json.loads(small_moe.canary.read_text()).values()) == [True]
+    monkeypatch.setattr(loading, "omlx_version", "other")
+    loading.load(small_moe.dst)
+    assert len(calls) == 2
+
+
+@needs_nax
+def test_canary_that_cannot_run_is_not_remembered(small_moe, monkeypatch):
+    calls = []
+
+    def prepare():
+        calls.append(1)
+        return frozenset()
+
+    monkeypatch.setattr(loading, "prepare_compaction", prepare)
+    for _ in range(2):
+        assert (
+            type(_switch(loading.load(small_moe.dst)[0])) is not compact.CompactSwitch
+        )
+    assert len(calls) == 2
+    assert not small_moe.canary.exists()
+
+
+@needs_nax
+def test_canary_needs_the_m5_reroute(tmp_path, monkeypatch):
+    monkeypatch.setattr(loading, "_canary_path", lambda: tmp_path / "canary.json")
+    monkeypatch.setattr(loading, "prefill_ready", lambda: False)
+    monkeypatch.setattr(
+        loading,
+        "prepare_compaction",
+        lambda: pytest.fail("checked without the reroute"),
+    )
+    assert loading._compact_plans() == frozenset()
+    assert not (tmp_path / "canary.json").exists()
+
+
+@needs_nax
+def test_failed_canary_unpacks_dense_experts_and_is_remembered(
+    small_moe, monkeypatch, caplog
+):
+    calls = []
+
+    def prepare():
+        calls.append(1)
+        raise RuntimeError("forced canary failure")
+
+    monkeypatch.setattr(loading, "prepare_compaction", prepare)
+    ranks = fmt.read_array(
+        *fmt.read_checkpoint_headers(small_moe.dst)[_prefix() + "ranks"]
+    )
+    for _ in range(2):
+        switch = _switch(loading.load(small_moe.dst)[0])
+        assert type(switch) is compact.SwitchClampedReLU2MLP
+        assert switch.w1.weight.shape == (16, 7168, 192)
+        assert switch.w2.weight.shape == (16, 1536, 896)
+        _assert_restores(
+            small_moe.bank, ranks, switch.w1.weight, switch.w1.scales, switch.w2.weight
+        )
+    assert len(calls) == 1
+    assert list(json.loads(small_moe.canary.read_text()).values()) == [False]
+    assert "unpacking 1 expert layers" in caplog.text
+
+
+@needs_metal
+def test_marker_must_match_the_tensors(small_moe):
+    config, marker = _marked(small_moe.dst)
+    rows = fmt.read_checkpoint_headers(small_moe.dst)[_prefix() + "w1.weight"][1].shape[
+        0
+    ]
+    assert loading._packed_layers(small_moe.dst, config, marker)[2][0] == rows
+    with pytest.raises(ValueError, match="not an MXFP4 expert layer"):
+        loading._packed_layers(small_moe.dst, config, marker._replace(layers=(0,)))
+    with pytest.raises(ValueError, match="omits it"):
+        loading._packed_layers(small_moe.dst, config, marker._replace(layers=()))
+    with pytest.raises(ValueError, match="lacks"):
+        loading._packed_layers(small_moe.src, config, marker)
+
+
+@needs_metal
+def test_tensor_shapes_and_offsets_must_match_the_marker(small_moe, tmp_path):
+    config, marker = _marked(small_moe.dst)
+    shard = next(small_moe.dst.glob("*.safetensors"))
+    tensors, metadata = fmt.read_header(shard)
+
+    def broken(edit):
+        items = []
+        for name, info in tensors.items():
+            item = (
+                name,
+                info.dtype,
+                info.shape,
+                fmt.FileSlice(shard, info.begin, info.end),
+            )
+            items.append(edit(item, info) or item)
+        target = tmp_path / "broken"
+        target.mkdir(exist_ok=True)
+        fmt.write_shard(target / shard.name, items, metadata)
+        return target
+
+    def short_ranks(item, info):
+        if item[0].endswith("switch_mlp.ranks"):
+            shape = (info.shape[0] - 1, info.shape[1])
+            end = info.begin + nbytes(shape)
+            return item[0], info.dtype, shape, fmt.FileSlice(shard, info.begin, end)
+
+    def nbytes(shape):
+        return 4 * shape[0] * shape[1]
+
+    def long_offsets(item, info):
+        if item[0].endswith("switch_mlp.offsets"):
+            data = fmt.read_array(shard, info)
+            data[-1] += 8
+            return item[0], info.dtype, info.shape, data
+
+    with pytest.raises(ValueError, match="ranks is I32"):
+        loading._packed_layers(broken(short_ranks), config, marker)
+    with pytest.raises(ValueError, match="offsets do not describe"):
+        loading._packed_layers(broken(long_offsets), config, marker)
+
+
+@needs_nax
+@pytest.mark.slow
+def test_three_loads_agree_bitwise(tmp_path):
+    from tests.test_mistral_large5_compact import _bank
+
+    experts = 512
+    bank = tuple(np.tile(a, (experts // 2, 1, 1)) for a in _bank()[0])
+    arrays = dict(zip(fmt.DENSE_SUFFIXES, map(mx.array, bank)))
+    plans = compact.canary_plans()
+
+    def quantized():
+        module = compact.SwitchClampedReLU2MLP(1536, 7168, experts, 16.0)
+        nn.quantize(module, group_size=32, bits=4, mode="mxfp4")
+        return module
+
+    packed = pack_experts(*arrays.values(), min_saving=0.10)
+    inner = quantized()
+    inner.w1.weight, inner.w1.scales, inner.w2.weight = packed[:3]
+    inner.w2.scales = arrays["w2.scales"]
+    load_time = compact.CompactSwitch(inner, *packed[4:], plans)
+
+    src = tmp_path / "src"
+    src.mkdir()
+    names = [_prefix() + s for s in fmt.DENSE_SUFFIXES]
+    _write_checkpoint(
+        src, {2: bank}, {"model-00001-of-00001.safetensors": names + _other()}
+    )
+    compact_convert.convert(src, tmp_path / "dst", log=lambda message: None)
+    config, marker = _marked(tmp_path / "dst")
+    ((rows, cap),) = loading._packed_layers(tmp_path / "dst", config, marker).values()
+    shard = next((tmp_path / "dst").glob("*.safetensors"))
+
+    def converted(lazy):
+        weights = mx.load(str(shard)) if lazy else loading._load_shard(shard)
+        switch = compact.CompactSwitch.empty(quantized(), rows, cap, plans)
+        mine = [
+            (n.removeprefix(_prefix()), a)
+            for n, a in weights.items()
+            if n.startswith(_prefix())
+        ]
+        switch.load_weights(mine)
+        return switch
+
+    switches = (load_time, converted(False), converted(True))
+    for switch in switches:
+        switch.eval()
+    rng = np.random.default_rng(5)
+    cases = (
+        (1, plans, "decode"),
+        (2, plans, "decode"),
+        (205, plans, "prefill"),
+        (205, frozenset(), "expanded"),
+    )
+    for tokens, checked, route in cases:
+        x = mx.array(rng.standard_normal((1, tokens, 1536)), dtype=mx.bfloat16)
+        routes = np.stack([rng.permutation(experts)[:10] for _ in range(tokens)])[None]
+        indices = mx.array(routes, dtype=mx.uint32)
+        scores = mx.array(rng.random((1, tokens, 10)), dtype=mx.float32)
+        outputs = []
+        for switch in switches:
+            switch._checked_plans = checked
+            with (
+                patch.object(
+                    compact.CompactSwitch,
+                    "_prefill",
+                    autospec=True,
+                    side_effect=compact.CompactSwitch._prefill,
+                ) as prefill,
+                patch.object(
+                    compact.CompactSwitch,
+                    "_expanded",
+                    autospec=True,
+                    side_effect=compact.CompactSwitch._expanded,
+                ) as expanded,
+            ):
+                outputs.append(switch(x, indices, scores, weighted_sum=True))
+            assert prefill.called == (route == "prefill"), route
+            assert expanded.called == (route == "expanded"), route
+        assert mx.array_equal(outputs[0], outputs[1]).item(), route
+        assert mx.array_equal(outputs[0], outputs[2]).item(), route

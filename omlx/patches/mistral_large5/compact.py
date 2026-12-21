@@ -28,12 +28,13 @@ def _use_qmv(rows: int, experts: int) -> bool:
     return rows < 16 or rows // experts < 4
 
 
+def prefill_ready() -> bool:
+    """Whether this process can run the NAX prefill kernels at all."""
+    return getattr(mx.gather_qmm, "_omlx_m5_reroute", False) and m5._on_nax_host()
+
+
 def _can_prefill(rows: int, plan: nax.Plan) -> bool:
-    if (
-        rows * 7168 >= 2**31
-        or not getattr(mx.gather_qmm, "_omlx_m5_reroute", False)
-        or not m5._on_nax_host()
-    ):
+    if rows * 7168 >= 2**31 or not prefill_ready():
         return False
     key = (mx.bfloat16, "mxfp4", 4, 32, plan, True, True)
     return nax._checked(key, nax._self_test) and nax._checked(
@@ -41,11 +42,22 @@ def _can_prefill(rows: int, plan: nax.Plan) -> bool:
     )
 
 
-def _prefill_plan(rows: int, experts: int) -> nax.Plan | None:
+def _aligned_plan(rows: int, experts: int) -> nax.Plan | None:
     plan = nax._plan(rows, experts, 1536, 7168)
-    if plan != nax._plan(rows, experts, 7168, 1536) or not _can_prefill(rows, plan):
-        return None
-    return plan
+    return plan if plan == nax._plan(rows, experts, 7168, 1536) else None
+
+
+def _prefill_plan(rows: int, experts: int) -> nax.Plan | None:
+    plan = _aligned_plan(rows, experts)
+    return plan if plan is not None and _can_prefill(rows, plan) else None
+
+
+def canary_plans() -> frozenset[nax.Plan]:
+    """The schedules `prepare_prefill` checks, without running any check."""
+    plans = (
+        _aligned_plan(per_expert * 8, 8) for per_expert in _PREFILL_ROWS_PER_EXPERT
+    )
+    return frozenset(plan for plan in plans if plan is not None)
 
 
 def prepare_compaction() -> frozenset[nax.Plan]:
@@ -227,30 +239,55 @@ class CompactSwitch(nn.Module):
         checked_plans: frozenset[nax.Plan],
     ):
         super().__init__()
-        self.switch = switch
+        self.clamp_scale = switch.clamp_scale
+        self.w1 = switch.w1
+        self.w2 = switch.w2
         self.offsets = offsets
         self.segments = segments
         self.ranks = ranks
         self.cap = cap
         self._checked_plans = checked_plans
 
+    @classmethod
+    def empty(
+        cls,
+        switch: SwitchClampedReLU2MLP,
+        rows: int,
+        cap: int,
+        checked_plans: frozenset[nax.Plan],
+    ) -> "CompactSwitch":
+        """Build the module for a packed layer of `rows` packed rows, ready to load."""
+        experts = switch.w1.weight.shape[0]
+        switch.w1.weight = mx.zeros((rows, 192), dtype=mx.uint32)
+        switch.w1.scales = mx.zeros((rows, 48), dtype=mx.uint8)
+        switch.w2.weight = mx.zeros((rows * 192,), dtype=mx.uint32)
+        return cls(
+            switch,
+            mx.zeros((experts + 1,), dtype=mx.int32),
+            mx.zeros((experts, 448), dtype=mx.uint32),
+            mx.zeros((experts, 7168), dtype=mx.int32),
+            cap,
+            checked_plans,
+        )
+
     def _expanded(self):
-        dense = copy(self.switch)
-        dense.w1 = copy(self.switch.w1)
-        dense.w2 = copy(self.switch.w2)
+        dense = SwitchClampedReLU2MLP(1, 1, 1, self.clamp_scale)
+        dense.w1 = copy(self.w1)
+        dense.w2 = copy(self.w2)
         dense.w1.weight, dense.w1.scales, dense.w2.weight = _restore_weights(
-            self.switch.w1.weight,
-            self.switch.w1.scales,
-            self.switch.w2.weight,
+            self.w1.weight,
+            self.w1.scales,
+            self.w2.weight,
             self.offsets,
             self.ranks,
         )
+        dense.eval()
         return dense
 
     def _prefill(self, x, indices, scores, weighted_sum):
         x_tok, row_map, idx, inv = sort_routes(mx.expand_dims(x, (-2, -3)), indices)
         idx = idx.astype(mx.uint32)
-        w1, w2 = self.switch.w1, self.switch.w2
+        w1, w2 = self.w1, self.w2
         h = project_up(
             x_tok,
             row_map,
@@ -261,7 +298,7 @@ class CompactSwitch(nn.Module):
             self.ranks,
             self.cap,
         )
-        h = clamped_relu2(h, self.switch.clamp_scale)
+        h = clamped_relu2(h, self.clamp_scale)
         y = project_down(h, idx, w2.weight, w2.scales, self.offsets, self.segments)
         if weighted_sum and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks():
             return quant_fast.moe_weighted_sum(y, inv, scores)
@@ -279,7 +316,7 @@ class CompactSwitch(nn.Module):
         )
         experts = self.ranks.shape[0]
         if eligible and _use_qmv(indices.size, experts):
-            w1, w2 = self.switch.w1, self.switch.w2
+            w1, w2 = self.w1, self.w2
             bank = (
                 w1.weight,
                 w1.scales,
