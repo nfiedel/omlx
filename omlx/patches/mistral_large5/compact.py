@@ -14,6 +14,7 @@ from .. import m5_gather_qmm_nax as nax
 from ..moe_routes import sort_routes
 from .compact_decode import decode
 from .compact_down import project_down
+from .compact_format import MIN_SAVING
 from .compact_pack import pack_experts
 from .compact_up import project_up
 from .moe import SwitchClampedReLU2MLP, _combine_experts, clamped_relu2
@@ -142,7 +143,7 @@ def pack_available(weights: dict[str, mx.array], pending: dict[str, int]) -> dic
         index = pending.pop(prefix)
         if weights[keys[0]].shape != (512, 7168, 192):
             continue
-        result = pack_experts(*(weights[k] for k in keys), min_saving=0.10)
+        result = pack_experts(*(weights[k] for k in keys), min_saving=MIN_SAVING)
         if result is None:
             continue
         for key, tensor in zip(keys, result[:4]):

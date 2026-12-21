@@ -1072,6 +1072,25 @@ def diagnose_command(args) -> int:
     return 1
 
 
+def compact_experts_command(args) -> int:
+    """Pack exact-zero MXFP4 expert channels of a Mistral Large 5 checkpoint."""
+    from omlx.patches.mistral_large5.compact_convert import convert
+
+    threshold = {} if args.min_saving is None else {"min_saving": args.min_saving}
+    try:
+        convert(
+            args.source,
+            args.destination,
+            force=args.force,
+            exclude_from_backup=args.exclude_from_backup,
+            **threshold,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cluster_command(args) -> int:
     """Run cluster diagnostics, collective checks, and shard planning."""
     import json
@@ -1616,6 +1635,38 @@ Example directory structure:
         help="What to diagnose. 'menubar' checks Tahoe ControlCenter visibility.",
     )
 
+    compact_parser = subparsers.add_parser(
+        "compact-experts",
+        help="Pre-pack exact-zero MXFP4 expert channels into a new checkpoint",
+        description=(
+            "Write a copy of a Mistral Large 5 checkpoint in which every routed "
+            "expert layer with enough all-zero intermediate channels is stored "
+            "packed. The source directory is only read."
+        ),
+    )
+    compact_parser.add_argument("source", type=str, help="Dense checkpoint directory")
+    compact_parser.add_argument(
+        "destination", type=str, help="New directory for the packed checkpoint"
+    )
+    compact_parser.add_argument(
+        "--min-saving",
+        type=float,
+        help=(
+            "Smallest fraction of a layer's bytes a packing must save "
+            "(default: the threshold of load-time packing)"
+        ),
+    )
+    compact_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Write into a non-empty destination, replacing its safetensors files",
+    )
+    compact_parser.add_argument(
+        "--exclude-from-backup",
+        action="store_true",
+        help="Mark the destination as excluded from Time Machine before writing",
+    )
+
     # Cluster diagnostics and planning for the first implementation slice.
     cluster_parser = subparsers.add_parser(
         "cluster",
@@ -1776,6 +1827,8 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
+        elif args.command == "compact-experts":
+            sys.exit(compact_experts_command(args))
         else:
             parser.print_help()
             sys.exit(1)
